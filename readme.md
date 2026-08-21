@@ -336,12 +336,16 @@ Checks run against the **full** dataset after both procedures completed.
 
 Hand-checked `ORD-8` (the reassigned order shown in §2) against the CSV:
 
-| Bucket | TimetoAccept | TimetoPickup | TimetoArriveatDoorStep | TimetoDeliver | Dropped | Delivered |
-|---|---|---|---|---|---|---|
-| 452001 / PRT-189 / 6-2026 | 4 | NULL | NULL | NULL | 1 | 0 |
-| 452001 / PRT-129 / 6-2026 | 1 | 16 | 11 | 40 | 0 | 1 |
+| Attempt | Attributed partner | TimetoAccept | TimetoPickup | TimetoArriveatDoorStep | TimetoDeliver |
+|---|---|---|---|---|---|
+| 1 (dropped) | PRT-189 | 4 | NULL | NULL | NULL |
+| 2 (delivered) | PRT-129 | 1 | 16 | 11 | 40 |
 
-Both rows match manual calculation from the raw timestamps: PRT-189 keeps its
+These are the per-attempt values the cursor produces; the `(452001, PRT-189,
+6, 2026)` and `(452001, PRT-129, 6, 2026)` buckets they feed into also contain
+other orders, so the bucket averages in `deliverystatistics` are not these
+numbers. Both attempts match manual calculation from the raw timestamps:
+PRT-189 keeps its
 own 4-minute accept and its drop, PRT-129 keeps the delivery, and PRT-129's
 `TimetoDeliver` of 40 minutes is measured from the order's *first*
 `PendingAssignment` at 02:17:09 (A10), not from its own acceptance.
