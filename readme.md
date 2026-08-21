@@ -1,72 +1,12 @@
-# CS6302 Lab Activity 2 — Delivery Metrics
+# CS6302 Lab Activity 2
 
 Roll number: 2026204021
 
 GitHub repo: https://github.com/Atharvojha/cs6302-lab02
 
-Files in here:
-
-- `solution.sql` — all the CREATE TABLE and CREATE PROCEDURE statements, in the order they need to run
-- `readme.md` — this file
-
----
-
-## How to run it
-
-Unzip the CSV somewhere, then open `solution.sql` and change the file path in the
-`LOAD DATA LOCAL INFILE` line near the top so it points at your copy. Then:
-
-```bash
-mysql -u root -p --local-infile=1 < solution.sql
-```
-
-The `--local-infile=1` bit is needed on the client, and the server also needs
-`local_infile` turned on (`SET GLOBAL local_infile = 1;`), otherwise the load
-just fails. Everything goes into a database called `fooddelivery_2026204021`
-(roll number added to the name as asked). The script calls both procedures at
-the end, so once it finishes both target tables are already filled in.
-
-I used MySQL 9.7.1. On my laptop the load took about 8 seconds,
-`PopulateDeliveryStatistics()` about 12 seconds and `PopulateRequestorStatistics()`
-about 8 seconds.
-
----
-
-## Looking at the data first
-
-Before writing any SQL I spent a while just counting things in the CSV, because
-I wanted to know what the messy cases actually were:
-
-- 829,801 rows and 100,000 orders
-- 2,000 requestors, 300 partners, 18 PIN codes
-- every timestamp is in 2026
-- there are 109,921 `PendingAssignment` events for 100,000 orders, so 9,921
-  orders were assigned twice
-- there are also exactly 9,921 `Dropped` events, so a re-assignment always
-  follows a drop
-- no order has more than two `PendingAssignment` events, so at most one re-assignment
-- `PartnerID` is blank only on `PendingAssignment` rows, never anywhere else
-- no order changes its PIN code or its requestor partway through
-
-This is what a re-assigned order looks like (`ORD-8`). This one example is
-basically what decided the whole design for me:
-
-```
-        PendingAssignment  02:17:09    (PartnerID is blank)
-PRT-189 Accepted           02:21:09
-PRT-189 HeadingforPickup   02:22:09
-PRT-189 Dropped            02:27:09    <- first partner gives up here
-        PendingAssignment  02:27:34    (blank again)
-PRT-129 Accepted           02:28:34
-PRT-129 ... PickedUp ... ArrivedatDoorStep ...
-PRT-129 Delivered          02:57:34
-```
-
 ---
 
 ## Assumptions
-
-These are all applied the same way in both procedures.
 
 **1. Database name.** Everything lives in `fooddelivery_2026204021`.
 
@@ -209,7 +149,7 @@ event the right partner, and then the counts are just one `GROUP BY`.
 
 ---
 
-## Task 3 — `requestorstatistics` and why I picked these KPIs
+## Task 3: KPIs
 
 The delivery table tells you which partner or area is doing badly. I wanted this
 one to answer the other side of it: which customer is having a bad time, and is
