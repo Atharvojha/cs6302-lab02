@@ -1,83 +1,62 @@
-# CS6302 — Lab Activity 2: Time-Travel Metrics for a Food-Delivery Application
+# CS6302 Lab Activity 2 — Delivery Metrics
 
-**Roll number:** 2026204021
-**Repository:** `https://github.com/Atharvojha/cs6302-lab02`
+Roll number: 2026204021
 
-| Deliverable | File |
-|---|---|
-| All `CREATE TABLE` / `CREATE PROCEDURE` statements | [`solution.sql`](solution.sql) |
-| Assumptions, KPI rationale, cursor discussion | `readme.md` (this file) |
+GitHub repo: https://github.com/Atharvojha/cs6302-lab02
 
-Everything below was developed and verified against **MySQL 9.7.1** on the full
-dataset (829,801 event rows / 100,000 orders).
+Files in here:
+
+- `solution.sql` — all the CREATE TABLE and CREATE PROCEDURE statements, in the order they need to run
+- `readme.md` — this file
 
 ---
 
-## 1. How to run
+## How to run it
 
-```bash
-unzip delivery_data_100k_expanded_pins.csv.zip
-```
-
-Edit the path in the `LOAD DATA LOCAL INFILE` statement near the top of
-`solution.sql` so it points at the unzipped CSV, then:
+Unzip the CSV somewhere, then open `solution.sql` and change the file path in the
+`LOAD DATA LOCAL INFILE` line near the top so it points at your copy. Then:
 
 ```bash
 mysql -u root -p --local-infile=1 < solution.sql
 ```
 
-`--local-infile=1` is needed on the client, and the server needs
-`local_infile=ON` (`SET GLOBAL local_infile = 1;`). The script ends by calling
-both procedures, so after it finishes both target tables are populated.
+The `--local-infile=1` bit is needed on the client, and the server also needs
+`local_infile` turned on (`SET GLOBAL local_infile = 1;`), otherwise the load
+just fails. Everything goes into a database called `fooddelivery_2026204021`
+(roll number added to the name as asked). The script calls both procedures at
+the end, so once it finishes both target tables are already filled in.
 
-The script creates and uses the database **`fooddelivery_2026204021`** (roll
-number appended, per instruction). Re-running the whole file is safe: it uses
-`CREATE DATABASE IF NOT EXISTS` plus `DROP TABLE IF EXISTS` / `DROP PROCEDURE IF
-EXISTS`, so it never drops the database itself.
-
-Objects created:
-
-| Object | Type | Purpose |
-|---|---|---|
-| `eventlog_staging` | table | raw CSV landing zone |
-| `deliverystatistics` | table | Task 1 target |
-| `requestorstatistics` | table | Task 3 target |
-| `PopulateDeliveryStatistics()` | procedure | Task 2 |
-| `PopulateRequestorStatistics()` | procedure | Task 3 |
-
-Observed runtimes on my laptop (Apple silicon, default InnoDB config):
-load ≈ 8 s, `PopulateDeliveryStatistics()` ≈ 12 s,
-`PopulateRequestorStatistics()` ≈ 8 s.
+I used MySQL 9.7.1. On my laptop the load took about 8 seconds,
+`PopulateDeliveryStatistics()` about 12 seconds and `PopulateRequestorStatistics()`
+about 8 seconds.
 
 ---
 
-## 2. What the data actually looks like
+## Looking at the data first
 
-I profiled the CSV before writing any SQL; these facts drove the assumptions
-below.
+Before writing any SQL I spent a while just counting things in the CSV, because
+I wanted to know what the messy cases actually were:
 
-| Fact | Value |
-|---|---|
-| Event rows / distinct orders | 829,801 / 100,000 |
-| Distinct requestors / partners / PINs | 2,000 / 300 / 18 |
-| Date range | 2026-01 … 2026-12 (single year) |
-| `PendingAssignment` events | 109,921 → **9,921 orders were re-assigned** |
-| Max `PendingAssignment` per order | 2 (so at most one re-assignment) |
-| `Dropped` events | 9,921 — exactly one per re-assignment |
-| Rows with empty `PartnerID` and status ≠ `PendingAssignment` | 0 |
-| Orders with more than one `PINCode` | 0 |
-| Orders with more than one `OrderRequestorID` | 0 |
-| `PendingAssignment` count vs `Accepted` count | equal (109,921) |
+- 829,801 rows and 100,000 orders
+- 2,000 requestors, 300 partners, 18 PIN codes
+- every timestamp is in 2026
+- there are 109,921 `PendingAssignment` events for 100,000 orders, so 9,921
+  orders were assigned twice
+- there are also exactly 9,921 `Dropped` events, so a re-assignment always
+  follows a drop
+- no order has more than two `PendingAssignment` events, so at most one re-assignment
+- `PartnerID` is blank only on `PendingAssignment` rows, never anywhere else
+- no order changes its PIN code or its requestor partway through
 
-A representative dropped-and-reassigned order (`ORD-8`) — this is the shape the
-whole design has to handle:
+This is what a re-assigned order looks like (`ORD-8`). This one example is
+basically what decided the whole design for me:
 
 ```
-        PendingAssignment  02:17:09     (PartnerID = '')
+        PendingAssignment  02:17:09    (PartnerID is blank)
 PRT-189 Accepted           02:21:09
 PRT-189 HeadingforPickup   02:22:09
-PRT-189 Dropped            02:27:09     <- attempt 1 ends here
-        PendingAssignment  02:27:34     (PartnerID = '')
+PRT-189 Dropped            02:27:09    <- first partner gives up here
+        PendingAssignment  02:27:34    (blank again)
 PRT-129 Accepted           02:28:34
 PRT-129 ... PickedUp ... ArrivedatDoorStep ...
 PRT-129 Delivered          02:57:34
@@ -85,167 +64,139 @@ PRT-129 Delivered          02:57:34
 
 ---
 
-## 3. Assumptions
+## Assumptions
 
-Every assumption is applied consistently across both procedures.
+These are all applied the same way in both procedures.
 
-**A1 — Database name.** All work lives in `fooddelivery_2026204021`; the roll
-number is appended to the database name as instructed.
+**1. Database name.** Everything lives in `fooddelivery_2026204021`.
 
-**A2 — Staging is a faithful copy.** `eventlog_staging` mirrors the six CSV
-columns with no cleaning or de-duplication. The only added column is `EventID`,
-an `AUTO_INCREMENT` surrogate key. Because `LOAD DATA` inserts in file order,
-`EventID` also preserves the original row order.
+**2. The staging table is just a copy of the CSV.** Same six columns, nothing
+cleaned or removed. The only thing I added is `EventID`, an auto-increment id.
+Since `LOAD DATA` inserts rows in file order, `EventID` also remembers the
+original order of the file, which turned out to be useful (see assumption 3).
 
-**A3 — Timestamps are naive local datetimes.** Stored as `DATETIME`, no
-timezone conversion. The whole dataset falls in calendar year 2026, so
-`YearofOrder` is always 2026 — the column is kept anyway so the schema still
-works for multi-year data.
+**3. Events inside an order are sorted by `Timestamp`, then `EventID`.** I sort
+by timestamp first, and if two events of the same order somehow share a
+timestamp I fall back to `EventID` to break the tie. Without that fallback the
+time metrics could come out differently on different runs, which I didn't want.
 
-**A4 — Event ordering within an order is `(Timestamp, EventID)`.** The
-timestamp is the primary sort key; `EventID` breaks ties deterministically if
-two events of the same order share a timestamp. Without a tie-breaker the
-sequence-dependent metrics would be non-deterministic.
+**4. How I handle dropped-and-reassigned orders (the main decision).**
+I split each order into *assignment attempts*. An attempt is one
+`PendingAssignment` plus every event after it until the next `PendingAssignment`.
+Every event in an attempt belongs to whichever partner accepted that attempt.
 
-**A5 — Attribution rule for dropped-and-reassigned orders (the key decision).**
-I attribute per **assignment attempt**, not per order.
+So for `ORD-8` above, the first attempt including its `Dropped` goes to PRT-189,
+and the second attempt including the `Delivered` goes to PRT-129.
 
-> An *assignment attempt* is one `PendingAssignment` event together with every
-> subsequent event of that order up to (but not including) the next
-> `PendingAssignment`. Every event in an attempt is attributed to the partner
-> named on that attempt's `Accepted` event.
+I thought about the two obvious alternatives and didn't like either. If I gave
+the whole order to the **final** partner, then PRT-129 would get a `Dropped`
+counted against them for something PRT-189 did. If I gave it to the **first**
+partner, then PRT-189 would get credit for a delivery they had nothing to do
+with. Splitting by attempt was the only version where each partner's row is
+actually about what that partner did, which seemed like the point of the table.
+The downside is that a re-assigned order shows up under two partners, which I've
+noted in assumption 9.
 
-So for `ORD-8` above, attempt 1 (including its `Dropped`) is charged to
-PRT-189, and attempt 2 (including the `Delivered`) is charged to PRT-129.
+**5. The blank `PartnerID` gets filled in.** On `PendingAssignment` rows
+`PartnerID` is an empty string rather than NULL, so I declared the column
+`NOT NULL DEFAULT ''`. I don't treat `''` as a real partner — those rows get
+attributed to whoever accepted that attempt, so `TotalPendingAssignment` ends up
+on the accepting partner instead of in a junk empty-string row. In this dataset
+every attempt does get accepted, so no empty rows appear at all (I checked, it's
+zero). If an attempt never got accepted its events would collect under `''`.
 
-*Why not "original partner" or "final partner"?* Both alternatives break the
-`TotalDropped` column. Under **final-partner** attribution the `Dropped` event
-would be charged to PRT-129, who did not drop anything — a partner scorecard
-that blames the rescuer is useless. Under **original-partner** attribution the
-successful delivery would be credited to PRT-189, who never picked the order
-up. Attempt-level attribution is the only rule where every one of the 14 status
-counts lands on the partner who actually generated that event, and it is the
-rule an operations team would want when ranking partners. Its cost is that a
-re-assigned order appears in two partner buckets, which is called out in A12.
+**6. Month and year always come from the order's *first* `PendingAssignment`.**
+The question says to do this, and I apply it to *all* of an order's events,
+including the second attempt. So if an order is placed at 23:58 on 31 March and
+re-assigned at 00:03 on 1 April, both attempts still count as March. Otherwise
+one order would get split across two months, which felt wrong.
 
-**A6 — PINCode is an order-level attribute.** Verified constant within every
-order (0 violations), so `MIN(PINCode)` per order is used and both attempts of a
-re-assigned order share the same PIN bucket.
+Also, since PIN code never changes within an order, both attempts share the same
+PIN too.
 
-**A7 — Placement month/year always come from the order's *first*
-`PendingAssignment`.** This is what the brief specifies, and I apply it to
-*all* events of the order, including a second attempt. So if an order is placed
-at 23:58 on 31 March and re-assigned at 00:03 on 1 April, both attempts are
-reported under March 2026. This keeps one order in one calendar period.
+**7. Time differences are in whole minutes.** I used `TIMESTAMPDIFF(MINUTE, ...)`
+as asked. It chops off the seconds rather than rounding, so a gap of 4 minutes
+25 seconds counts as 4. Each order's value is a whole number and only the
+average stored in the table has decimals.
 
-**A8 — Empty `PartnerID` is back-filled, not treated as a partner.**
-`PartnerID` is `''` (not NULL) on `PendingAssignment` rows; the staging column
-is therefore `NOT NULL DEFAULT ''`. Those rows are attributed to the partner who
-accepted that attempt (A5), so `TotalPendingAssignment` is charged to the
-accepting partner rather than to a junk `''` bucket. In this dataset every
-attempt has an `Accepted` event, so no `''` bucket is produced (verified: 0
-rows). Defensively, if an attempt ever had no `Accepted`, its events would
-collect under `PartnerID = ''`.
+**8. Three of the four time metrics are per attempt, one is per order.**
 
-**A9 — Time differences are whole minutes.** `TIMESTAMPDIFF(MINUTE, …)` as the
-brief requires, which **truncates** rather than rounds (a 4 min 25 s gap counts
-as 4). The per-order values are integers; only the bucket *average* is stored
-as `DECIMAL(10,2)`.
-
-**A10 — Scope of each time metric.** Three of the four are measured *within one
-attempt*; `TimetoDeliver` is measured *across the whole order*:
-
-| Metric | Measured from → to | Scope |
+| Metric | From → to | Measured over |
 |---|---|---|
-| `TimetoAccept` | that attempt's `PendingAssignment` → its `Accepted` | attempt |
-| `TimetoPickup` | that attempt's `Accepted` → its `PickedUp` | attempt |
-| `TimetoArriveatDoorStep` | that attempt's `PickedUp` → its `ArrivedatDoorStep` | attempt |
-| `TimetoDeliver` | the **order's first** `PendingAssignment` → `Delivered` | order |
+| `TimetoAccept` | that attempt's `PendingAssignment` → its `Accepted` | one attempt |
+| `TimetoPickup` | that attempt's `Accepted` → its `PickedUp` | one attempt |
+| `TimetoArriveatDoorStep` | that attempt's `PickedUp` → its `ArrivedatDoorStep` | one attempt |
+| `TimetoDeliver` | the order's **first** `PendingAssignment` → `Delivered` | whole order |
 
-`TimetoDeliver` is defined by the brief as running from the *first*
-`PendingAssignment`, so for a re-assigned order it deliberately includes the
-time wasted on the failed first attempt, and that whole span is charged to the
-partner who finally delivered. This is asymmetric with the other three metrics
-and slightly unfair to the rescuing partner, but it is what the specification
-asks for, so I implemented it literally rather than "fixing" it. It is also the
-right number from the *customer's* point of view, which is why the same
-definition is reused for `AvgTimeToDeliver` in `requestorstatistics`.
+`TimetoDeliver` is defined in the question as starting from the first
+`PendingAssignment`, so for a re-assigned order it includes all the time wasted
+on the failed first attempt, and that whole thing lands on the partner who
+finally delivered. That's a bit unfair on the second partner, but it's what was
+asked for so I did it that way instead of changing the definition. It's also the
+number the customer actually experiences, which is why I reused the same
+definition for `AvgTimeToDeliver` in the requestor table.
 
-**A11 — Averages ignore missing milestones.** `AVG()` skips NULLs, so
-`TimetoPickup` averages only over attempts that actually reached `PickedUp`. An
-attempt that was dropped or cancelled early contributes to the counts but not
-to the later time metrics, and a bucket where *no* attempt reached a milestone
-stores `NULL` there rather than 0 — 0 would wrongly read as "instant".
+**9. `TotalOrders` counts distinct order ids, so it doesn't add up to 100,000.**
+This follows from assumption 4. If you add `TotalOrders` across every row you get
+109,892, not 100,000, because re-assigned orders appear under two partners. The
+number isn't 109,921 either, because 29 orders happened to be re-offered to the
+*same* partner twice, and `COUNT(DISTINCT OrderID)` correctly counts those once.
+So this column is a per-row count and shouldn't be summed up.
 
-**A12 — `TotalOrders` is `COUNT(DISTINCT OrderID)`,** exactly as defined in the
-brief. Consequence worth stating: because a re-assigned order is attributed to
-two partners (A5), summing `TotalOrders` over all buckets gives **109,892**, not
-100,000. That is 109,921 attempts minus **29** orders that were re-offered to
-the *same* partner twice and so are correctly counted once in that partner's
-bucket (verified). `TotalOrders` is a per-bucket count, not a global order
-count, and must not be summed across partners.
+**10. Empty milestones are left as NULL, not 0.** `AVG()` skips NULLs, so
+`TimetoPickup` is averaged only over attempts that actually reached `PickedUp`.
+If nothing in a row ever got that far the column stays NULL. I didn't want to
+put 0 there because 0 would look like it happened instantly.
 
-**A13 — `requestorstatistics` grain is (requestor, year, month).** One row per
-requestor per calendar month, matching `deliverystatistics`'s monthly period so
-the two tables can be joined on the same period. This gives 23,633 rows. A
-lifetime-per-requestor grain would have been simpler but would hide month-over-
-month trends, which is what an ops team actually watches.
+**11. For `requestorstatistics` I used one row per requestor per month.**
+Same monthly level as the delivery table so the two can be lined up against each
+other. That gives 23,633 rows. One row per requestor for all time would have been
+easier but then you can't see anything change month to month.
 
-**A14 — An order's outcome is the presence of the corresponding event.** An
-order counts as delivered / cancelled / failed / returned if it contains at
-least one `Delivered` / `Cancelled` / `DeliveryFailed` / `Returned` event. These
-outcomes are mutually exclusive in this dataset, so
-`FulfilmentRate + CancellationRate + FailureRate ≈ 100`, but nothing in the
-schema enforces that.
+An order counts as delivered / cancelled / failed / returned if it has that
+event in it. The rates are percentages out of the orders placed that month, so a
+customer with 3 orders and one with 20 can still be compared. Ties for
+"most used PIN" and "most frequent partner" are broken by the smaller id, just so
+the answer is the same every time I run it.
 
-**A15 — Rates are percentages over `TotalOrdersPlaced`,** stored as
-`DECIMAL(5,2)`. The denominator is orders placed in that requestor-month, so
-rates are directly comparable across requestors of different sizes.
-
-**A16 — "Most used" / "most frequent" ties are broken deterministically** by
-the smaller `PINCode` / `PartnerID` (`ROW_NUMBER() … ORDER BY COUNT(*) DESC,
-<id>`). Without the second sort key the winner would be arbitrary and the
-procedure would not be reproducible. `MostFrequentPartnerID` counts *distinct
-orders accepted*, not raw events, so a partner is not inflated by orders that
-happen to emit more status rows.
-
-**A17 — Both procedures are re-runnable via `TRUNCATE`.** Each begins by
-truncating its target table and dropping its temporary tables, then rebuilds
-from scratch. I chose truncate-and-rebuild over an upsert because the metrics
-are full-history aggregates — an upsert would leave behind stale buckets whose
-source rows had been deleted. Verified idempotent: a second consecutive run
-produces a byte-identical result (0 rows added, 0 rows lost, both tables).
+**12. Both procedures truncate their table first so they can be re-run.** I went
+with truncate-and-rebuild rather than updating rows in place, because these are
+totals over the whole history and an update would leave old rows sitting there
+that no longer belong. I ran both twice in a row to check, and the second run
+gives exactly the same rows as the first.
 
 ---
 
-## 4. Task 2 — how `PopulateDeliveryStatistics()` works
+## Task 2 — how `PopulateDeliveryStatistics()` works
 
-Five steps, mixing cursor and set-based work as the brief allows:
+It goes in five steps:
 
-| Step | Technique | Does |
-|---|---|---|
-| 1 | `GROUP BY` | one row per order → PIN + placement month/year (A7) |
-| 2 | **explicit cursor** | splits orders into attempts, computes the 4 time metrics |
-| 3 | window function | attempt number for all 829,801 event rows |
-| 4 | `GROUP BY` | the 14 status counts |
-| 5 | `UPDATE … JOIN` | writes the 4 averages onto the target rows |
+1. A `GROUP BY` to get one row per order with its PIN and its placement
+   month/year (assumption 6).
+2. **The cursor.** This walks the events in order and works out the attempts and
+   the four time metrics.
+3. A window function to tag every event row with which attempt it belongs to.
+4. A `GROUP BY` for the 14 status counts.
+5. An `UPDATE ... JOIN` to write the four averages onto the rows.
 
-**The cursor (step 2)** satisfies the required elements: `DECLARE cur_events
-CURSOR FOR …`, `DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = 1`, and a
-`LOOP … FETCH … LEAVE` block. It walks the event log once in
-`(OrderID, Timestamp, EventID)` order carrying running state — the order's
-first `PendingAssignment`, the current attempt's `PendingAssignment`, and the
-`Accepted` / `PickedUp` timestamps. A `PendingAssignment` row closes the
-previous attempt (writing one row into a temp table) and opens a new one; the
-final attempt is flushed when the handler fires. Two efficiency choices:
+The cursor is the part the question asks for, so that's where the sequence-based
+work happens. It has the `DECLARE ... CURSOR FOR`, the
+`DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = 1`, and a
+`LOOP / FETCH / LEAVE`. As it walks through it keeps a few variables around —
+the order's first `PendingAssignment`, the current attempt's `PendingAssignment`,
+and the `Accepted` and `PickedUp` times. When it hits a `PendingAssignment` it
+closes off the attempt it was building, writes one row for it, and starts a new
+one. The last attempt gets written when the handler fires at the end.
 
-- the cursor selects **only the five milestone statuses** it needs
-  (494,587 of 829,801 rows), since the other statuses do not bound any metric;
-- it writes **one row per attempt** (~110k inserts) instead of one statement
-  per event, which is what keeps the pass at ~12 s instead of minutes.
+Two things I did to stop it being unbearably slow:
 
-Step 3 numbers every event's attempt with a running count of
-`PendingAssignment` rows:
+- the cursor only selects the five statuses it actually needs (494,587 rows out
+  of 829,801) — the other statuses don't mark the start or end of anything
+- it writes one row per attempt (about 110,000 inserts) instead of running a
+  statement for every single event
+
+Step 3 works out the attempt number by keeping a running count of how many
+`PendingAssignment` rows have been seen so far in that order:
 
 ```sql
 SUM(CASE WHEN Status = 'PendingAssignment' THEN 1 ELSE 0 END)
@@ -253,106 +204,101 @@ SUM(CASE WHEN Status = 'PendingAssignment' THEN 1 ELSE 0 END)
           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
 ```
 
-Joining that to the cursor's attempt table on `(OrderID, AttemptNo)` gives every
-event its owning partner, and the counts then fall out of a single `GROUP BY`.
+Joining that back to the cursor's output on `(OrderID, AttemptNo)` gives every
+event the right partner, and then the counts are just one `GROUP BY`.
 
 ---
 
-## 5. Task 3 — `requestorstatistics` KPI rationale
+## Task 3 — `requestorstatistics` and why I picked these KPIs
 
-The delivery table answers *"which partner/area is underperforming?"*. This one
-answers the mirror question: *"which customer is having a bad experience, and
-is it bad enough that we are about to lose them?"* Every KPI is picked to be
-something an ops team can act on.
+The delivery table tells you which partner or area is doing badly. I wanted this
+one to answer the other side of it: which customer is having a bad time, and is
+it bad enough that they'd stop ordering. So I picked things you could actually
+do something about.
 
-| KPI | Why an ops team needs it |
+| KPI | Why it's useful |
 |---|---|
-| `TotalOrdersPlaced` | Demand and customer value. Also the denominator for every rate, and the thing that tells you whether a bad rate is a real signal or just two orders. |
-| `TotalDelivered` | The count of times the platform actually did its job for this customer. |
-| `TotalCancelled` | Absolute cancellation volume — feeds refund/credit workload, which a rate alone hides. |
-| `TotalDeliveryFailed` | Failures are worse than cancellations: the food was made, picked up, and then lost. Directly a cost line. |
-| `TotalReturned` | Confirms the failed order physically came back to the store, so failure cost can be reconciled against returned stock. |
-| `TotalReassigned` | Orders that needed a second partner. A customer silently absorbing repeated re-assignments is a churn risk long before they complain. |
-| `CancellationRate` | Normalised, so a 20-order and a 2-order customer are comparable. A persistently high rate usually means a bad address or an unservable area, not a bad customer. |
-| `FailureRate` | The single best "is this customer being failed by us?" number; the natural trigger for proactive credits. |
-| `FulfilmentRate` | The positive framing, and the one to put on a dashboard — it is what the customer perceives as reliability. |
-| `ReassignmentRate` | Separates *area* problems (many partners dropping the same PIN) from *partner* problems. |
-| `AvgTimeToAccept` | Time the customer spends staring at "finding a partner". Long values point at supply shortage in the customer's PIN at their usual order time. |
-| `AvgTimeToDeliver` | The headline promise. Compared against the SLA to decide whether this customer is being systematically under-served. |
-| `WorstTimeToDeliver` | Averages hide disasters. One 95-minute delivery drives a complaint far more than a slightly high mean, so the max is tracked separately. |
-| `DistinctPINsUsed` / `MostUsedPIN` | Where this customer actually orders. `MostUsedPIN` lets a bad customer experience be traced to a bad *area*, and links this table straight back to `deliverystatistics`. |
-| `DistinctPartnersUsed` / `MostFrequentPartnerID` | Detects concentration. If one customer's failures all trace to one partner, that is a partner problem; if they are spread over 14 partners, it is an area or address problem. |
-| `FirstOrderTimestamp` / `LastOrderTimestamp` | Activity window within the month — cheap recency/engagement signal and a lapsed-customer flag. |
+| `TotalOrdersPlaced` | How much this customer orders. Also what all the rates are divided by, and it tells you whether a bad rate is real or just two orders. |
+| `TotalDelivered` | How many times it actually worked. |
+| `TotalCancelled` | Cancellations as a plain count, since that's refund work for someone. |
+| `TotalDeliveryFailed` | Worse than a cancellation — the food was cooked and picked up and then lost, so it costs real money. |
+| `TotalReturned` | Confirms the failed order actually came back to the store, so the loss can be checked against returned stock. |
+| `TotalReassigned` | Orders that needed a second partner. Someone quietly putting up with this a lot is likely to stop ordering before they ever complain. |
+| `CancellationRate` | The same thing as a percentage so customers of different sizes can be compared. Usually means a bad address or a hard-to-serve area rather than a difficult customer. |
+| `FailureRate` | The clearest "are we letting this person down" number, and a decent trigger for giving them a refund before they ask. |
+| `FulfilmentRate` | The positive version, and the one worth putting on a dashboard since it's what the customer thinks of as reliability. |
+| `ReassignmentRate` | Helps tell an area problem from a partner problem — lots of partners dropping the same PIN means the area is the issue. |
+| `AvgTimeToAccept` | How long the customer sits looking at "finding a partner". If it's high there probably aren't enough partners near them at that time. |
+| `AvgTimeToDeliver` | The main promise. Compare it against the target time to see if this customer is consistently getting a worse deal. |
+| `WorstTimeToDeliver` | Averages hide the disasters. One 95-minute delivery causes a complaint; a slightly high average doesn't. |
+| `MostUsedPIN` and `DistinctPINsUsed` | Where they actually order to. `MostUsedPIN` lets you trace a bad experience back to a bad area, and links straight back to `deliverystatistics`. |
+| `MostFrequentPartnerID` and `DistinctPartnersUsed` | If all of one customer's problems come from one partner that's a partner problem; if they're spread over 14 partners it's the area or the address. |
+| `FirstOrderTimestamp` / `LastOrderTimestamp` | Rough idea of when they were active that month, and an easy way to spot someone who's stopped ordering. |
 
-`PopulateRequestorStatistics()` is written **entirely set-based** (window
-functions, no cursor) on purpose, so the two procedures form a direct
-comparison — see the next section.
-
----
-
-## 6. Task 4 — cursor vs. set-based
-
-**Metric chosen: `TimetoAccept`.**
-
-Yes, it can be done set-based, and I implemented it both ways to be sure:
-`MAX(CASE WHEN Status = 'PendingAssignment' THEN Timestamp END) OVER (PARTITION
-BY OrderID ORDER BY Timestamp, EventID ROWS UNBOUNDED PRECEDING)` carries the
-current attempt's assignment timestamp down to each `Accepted` row, so a single
-`TIMESTAMPDIFF` on the filtered result reproduces exactly what the cursor
-computes row by row (`PopulateRequestorStatistics()` step 2 does this, and it
-agrees with the cursor's numbers). What is gained by going set-based is speed
-and simplicity: the optimizer sorts each `OrderID` partition once and streams
-the frame in C, whereas the cursor pays interpreter overhead for all 494,587
-fetches plus ~110k single-row inserts. Measured on the full dataset the cursor
-pass takes ~12 s against ~2.8 s for the equivalent window query — and both
-return the same 109,921 pairs with the same 3.00-minute mean, so the speedup
-costs nothing in accuracy. The gap widens with data volume, because the
-procedural version cannot be parallelised or spilled efficiently. What is lost is shared state: the cursor
-computes **all four** time metrics in one pass because `first_pa`, `pa_ts`,
-`acc_ts` and `pick_ts` are all live in the same iteration, while the set-based
-version needs a separate window expression (and effectively a separate sort) per
-metric, and the "an attempt ends at the next `PendingAssignment`" rule has to be
-re-expressed in every one of them. So the honest trade-off is that set-based
-wins decisively for any *single* metric, while the cursor stays defensible when
-one ordered walk has to maintain a genuine multi-variable state machine — which
-is exactly why I used the cursor in Task 2 and window functions in Task 3.
+I wrote `PopulateRequestorStatistics()` without a cursor on purpose, using window
+functions instead, so that the two procedures make a fair comparison for the next
+question.
 
 ---
 
-## 7. Verification
+## Task 4 — cursor vs set-based
 
-Checks run against the **full** dataset after both procedures completed.
+The metric I'll take is `TimetoAccept`. It can definitely be done without a
+cursor, and I actually wrote it both ways to make sure:
+`MAX(CASE WHEN Status = 'PendingAssignment' THEN Timestamp END) OVER (PARTITION BY
+OrderID ORDER BY Timestamp, EventID ROWS UNBOUNDED PRECEDING)` carries the
+current attempt's assignment time down onto the `Accepted` row, and then one
+`TIMESTAMPDIFF` gives the same answer the cursor works out row by row — that's
+what step 2 of `PopulateRequestorStatistics()` does, and both versions return the
+same 109,921 pairs with the same 3.00 minute average. What you gain by dropping
+the cursor is speed and less code: the window version took about 2.8 seconds
+against roughly 12 seconds for the cursor pass, because MySQL sorts each order's
+rows once and streams through them instead of going back and forth through the
+stored-procedure interpreter for half a million fetches. What you lose is the
+shared state — the cursor gets all four time metrics out of one walk through the
+data because the first `PendingAssignment`, the `Accepted` time and the
+`PickedUp` time are all sitting in variables at the same moment, whereas the
+window version needs a separate expression and effectively a separate pass for
+each metric, and the "an attempt ends at the next `PendingAssignment`" rule has
+to be written out again in every one of them. So for any single metric the
+set-based version wins easily, and the cursor is only really worth it when one
+pass has to keep track of several things at once — which is why I used the cursor
+in Task 2 and window functions in Task 3.
 
-| Check | Result |
-|---|---|
-| Rows loaded / distinct orders | 829,801 / 100,000 — matches the brief |
-| All 14 status counts, `deliverystatistics` vs raw event log | identical on every status |
-| Sum of all 14 count columns vs `COUNT(*)` on staging | 829,801 = 829,801 — no event lost or double-counted |
-| Buckets with `PartnerID = ''` | 0 (A8) |
-| `requestorstatistics` totals vs raw log | 100,000 placed / 89,882 delivered / 5,019 cancelled / 5,099 failed / 9,921 reassigned — all match |
-| `MostUsedPIN` / `MostFrequentPartnerID` NULLs | 0 |
-| Cursor vs. set-based `TimetoAccept` | both produce 109,921 pairs, mean 2.9962 min — the two implementations agree |
-| Idempotency (2nd consecutive run) | 0 rows added, 0 rows lost, both tables |
+---
 
-Hand-checked `ORD-8` (the reassigned order shown in §2) against the CSV:
+## Checks I ran
 
-| Attempt | Attributed partner | TimetoAccept | TimetoPickup | TimetoArriveatDoorStep | TimetoDeliver |
+I ran these on the full dataset after both procedures finished:
+
+- 829,801 rows loaded and 100,000 orders, which matches the question
+- all 14 status counts in `deliverystatistics` match the counts straight off the
+  event log
+- adding up all 14 count columns gives 829,801, the same as the number of rows in
+  staging, so no event is missing or counted twice
+- no rows with a blank `PartnerID` (assumption 5)
+- the requestor table totals match the raw log too — 100,000 placed, 89,882
+  delivered, 5,019 cancelled, 5,099 failed, 9,921 re-assigned
+- no NULLs in `MostUsedPIN` or `MostFrequentPartnerID`
+- running both procedures a second time gives identical rows
+
+I also worked out `ORD-8` by hand from the CSV and compared:
+
+| Attempt | Partner | TimetoAccept | TimetoPickup | TimetoArriveatDoorStep | TimetoDeliver |
 |---|---|---|---|---|---|
 | 1 (dropped) | PRT-189 | 4 | NULL | NULL | NULL |
 | 2 (delivered) | PRT-129 | 1 | 16 | 11 | 40 |
 
-These are the per-attempt values the cursor produces; the `(452001, PRT-189,
-6, 2026)` and `(452001, PRT-129, 6, 2026)` buckets they feed into also contain
-other orders, so the bucket averages in `deliverystatistics` are not these
-numbers. Both attempts match manual calculation from the raw timestamps:
-PRT-189 keeps its
-own 4-minute accept and its drop, PRT-129 keeps the delivery, and PRT-129's
-`TimetoDeliver` of 40 minutes is measured from the order's *first*
-`PendingAssignment` at 02:17:09 (A10), not from its own acceptance.
+Both match. PRT-189 keeps its own 4 minute accept and its drop, PRT-129 keeps the
+delivery, and PRT-129's 40 minutes is counted from the order's first
+`PendingAssignment` at 02:17:09 rather than from its own accept, which is
+assumption 8. These are the per-attempt numbers — the actual rows in
+`deliverystatistics` for those two partners also contain other orders, so they
+show averages rather than these exact values.
 
-Resulting metric ranges across all 52,976 buckets look operationally plausible:
+The overall numbers came out looking sensible for a food delivery app:
 
-| Metric | Min | Avg | Max |
+| Metric | Min | Average | Max |
 |---|---|---|---|
 | `TimetoAccept` | 1.00 | 3.00 | 5.00 |
 | `TimetoPickup` | 8.00 | 21.22 | 73.00 |
@@ -361,18 +307,13 @@ Resulting metric ranges across all 52,976 buckets look operationally plausible:
 
 ---
 
-## 8. Known limitations
+## Things I know aren't perfect
 
-- `TIMESTAMPDIFF(MINUTE, …)` truncates, so every duration is biased low by up
-  to 59 seconds (A9). Seconds-level precision would need
-  `TIMESTAMPDIFF(SECOND, …)/60`; I kept minutes because the brief asked for
-  minute-based differences.
-- `TimetoDeliver` charges a re-assigned order's wasted first-attempt time to
-  the rescuing partner (A10). Documented rather than silently changed, because
-  the brief defines the metric from the first `PendingAssignment`.
-- The cursor is the slowest step by a wide margin; §6 explains why it is kept.
-- `DistinctPartnersUsed` counts partners that *accepted* an order, so a
-  requestor whose order was only ever pending contributes 0. Not reachable in
-  this dataset (every attempt has an `Accepted`).
-- The dataset spans one year only, so `YearofOrder` is untested against
-  multi-year data, and month-over-month comparisons never cross a year boundary.
+- `TIMESTAMPDIFF(MINUTE, ...)` throws away the seconds, so every duration is up
+  to 59 seconds short. I could have used seconds and divided by 60, but the
+  question asked for minutes so I left it.
+- `TimetoDeliver` blames the second partner for time wasted by the first one
+  (assumption 8). I've written it down rather than quietly changing it.
+- The cursor is easily the slowest part of the whole thing.
+- Everything is from 2026, so I never actually got to test that `YearofOrder`
+  behaves properly across two different years.
